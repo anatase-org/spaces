@@ -637,6 +637,9 @@ gen_require(`
 	type user_home_t;
 ')
 allow spaces_container_t user_home_t:{ dir file } mounton;
+# Wine also relocates PE executables and DLLs in prefixes stored in
+# explicitly shared host-home directories.
+allow spaces_container_t user_home_t:file execmod;
 
 # Copies and moves between host-home and space directories may preserve or
 # reset file contexts, including directories created by package installers.
