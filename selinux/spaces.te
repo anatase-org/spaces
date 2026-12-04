@@ -262,6 +262,9 @@ allow spaces_container_t spaces_file_t:dir_file_class_set map;
 manage_dirs_pattern(spaces_container_t, spaces_file_t, spaces_file_t)
 manage_files_pattern(spaces_container_t, spaces_file_t, spaces_file_t)
 exec_files_pattern(spaces_container_t, spaces_file_t, spaces_file_t)
+# Wine modifies private executable mappings when relocating PE executables
+# and DLLs from the guest filesystem.
+allow spaces_container_t spaces_file_t:file execmod;
 manage_lnk_files_pattern(spaces_container_t, spaces_file_t, spaces_file_t)
 manage_fifo_files_pattern(spaces_container_t, spaces_file_t, spaces_file_t)
 manage_sock_files_pattern(spaces_container_t, spaces_file_t, spaces_file_t)

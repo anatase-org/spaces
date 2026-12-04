@@ -406,6 +406,10 @@ class PackagingTests(unittest.TestCase):
             type_enforcement,
         )
         self.assertIn(
+            "allow spaces_container_t spaces_file_t:file execmod;",
+            type_enforcement,
+        )
+        self.assertIn(
             "allow spaces_container_t tmpfs_t:{ dir file } relabelfrom;",
             type_enforcement,
         )
