@@ -739,6 +739,7 @@ def _enter(
                 0,
                 f"--launch-environment={serialized}",
             )
+    if enter_user is None:
         steam_app_id = os.environ.get("SteamAppId", "")
         steam_game_id = os.environ.get("SteamGameId", "")
         if (

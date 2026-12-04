@@ -1440,7 +1440,7 @@ class CliTests(unittest.TestCase):
             ],
         )
 
-    def test_non_graphical_enter_does_not_send_launch_environment(
+    def test_non_graphical_enter_sends_steam_ids_and_launch_environment(
         self,
     ) -> None:
         identity = core.Identity(1000, 1000, Path("/home/alice"))
@@ -1448,6 +1448,7 @@ class CliTests(unittest.TestCase):
             mock.patch.dict(
                 cli.os.environ,
                 {
+                    "DESKTOP_STARTUP_ID": "x11-startup-id",
                     "SteamAppId": "1234",
                     "SteamGameId": "5678",
                     "XDG_ACTIVATION_TOKEN": "wayland-token",
@@ -1467,10 +1468,25 @@ class CliTests(unittest.TestCase):
                 "_invoke_raw_helper",
                 return_value=0,
             ) as invoke,
+            mock.patch.object(cli.os, "getpid", return_value=4321),
         ):
-            self.assertEqual(cli.main(["enter", "work"]), 0)
+            self.assertEqual(
+                cli.main(["enter", "work", "--", "/usr/bin/kate"]), 0
+            )
 
-        invoke.assert_called_once_with("enter", ["alice@work"])
+        invoke.assert_called_once_with(
+            "enter",
+            [
+                "--steam-app-id=1234",
+                "--caller-pid=4321",
+                "--launch-environment="
+                '{"DESKTOP_STARTUP_ID":"x11-startup-id",'
+                '"XDG_ACTIVATION_TOKEN":"wayland-token"}',
+                "alice@work",
+                "--",
+                "/usr/bin/kate",
+            ],
+        )
 
     def test_graphical_enter_requires_valid_steam_id_pair(self) -> None:
         identity = core.Identity(1000, 1000, Path("/home/alice"))
