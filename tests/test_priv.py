@@ -1632,6 +1632,54 @@ class PrivilegedTests(unittest.TestCase):
                 machine.terminate()
                 machine.wait()
 
+    def test_machine_shell_terminates_steam_launch_if_both_pidfds_ready(self) -> None:
+        poller = mock.Mock()
+        poller.poll.side_effect = [[], [(99, 1), (98, 1)]]
+        machine = mock.Mock(pid=4321)
+        machine.poll.return_value = 0
+        with (
+            mock.patch.object(priv.select, "poll", return_value=poller),
+            mock.patch.object(priv.subprocess, "Popen", return_value=machine),
+            mock.patch.object(priv.os, "pidfd_open", return_value=98),
+            mock.patch.object(priv.os, "close"),
+            mock.patch.object(priv.secrets, "token_hex", return_value="launch-token"),
+            mock.patch.object(priv.pwd, "getpwnam", return_value=mock.Mock(pw_uid=1000)),
+            mock.patch.object(priv, "_terminate_launch") as terminate,
+        ):
+            self.assertEqual(
+                priv._machine_shell(
+                    "alice", "work", ["id", "-u"],
+                    caller_pidfd=99, steam_app_id=123, launcher=True,
+                ),
+                128 + signal.SIGTERM,
+            )
+        terminate.assert_called_once_with("launch-token", 1000)
+        machine.terminate.assert_not_called()
+
+    def test_machine_shell_terminates_steam_launch_if_machinectl_exits_first(self) -> None:
+        poller = mock.Mock()
+        poller.poll.side_effect = [[], [(98, 1)]]
+        machine = mock.Mock(pid=4321)
+        machine.poll.return_value = -signal.SIGTERM
+        with (
+            mock.patch.object(priv.select, "poll", return_value=poller),
+            mock.patch.object(priv.subprocess, "Popen", return_value=machine),
+            mock.patch.object(priv.os, "pidfd_open", return_value=98),
+            mock.patch.object(priv.os, "close"),
+            mock.patch.object(priv.secrets, "token_hex", return_value="launch-token"),
+            mock.patch.object(priv.pwd, "getpwnam", return_value=mock.Mock(pw_uid=1000)),
+            mock.patch.object(priv, "_terminate_launch") as terminate,
+        ):
+            self.assertEqual(
+                priv._machine_shell(
+                    "alice", "work", ["id", "-u"],
+                    caller_pidfd=99, steam_app_id=123, launcher=True,
+                ),
+                -signal.SIGTERM,
+            )
+        terminate.assert_called_once_with("launch-token", 1000)
+        machine.terminate.assert_not_called()
+
     def test_terminate_launch_signals_only_the_matching_user_reaper(
         self,
     ) -> None:

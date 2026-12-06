@@ -433,9 +433,11 @@ def _machine_shell(
         while True:
             ready = {descriptor for descriptor, _events in poller.poll()}
             returncode = process.poll()
-            if returncode is not None:
-                return returncode
-            if caller_pidfd in ready:
+            # Steam can stop the client and machinectl at the same time.
+            # Still clean up that launch if both pidfds become ready together.
+            if caller_pidfd in ready and (
+                returncode is None or steam_app_id is not None
+            ):
                 if launch_id is not None:
                     user = pwd.getpwnam(user_name)
                     _terminate_launch(launch_id, user.pw_uid)
@@ -443,6 +445,14 @@ def _machine_shell(
                     process.terminate()
                 process.wait()
                 return 128 + signal.SIGTERM
+            if returncode is not None:
+                # A Steam guest launcher normally reports only after all of
+                # its descendants exit. If machinectl was killed first,
+                # explicitly stop the surviving launch before we return.
+                if steam_app_id is not None and launch_id is not None:
+                    user = pwd.getpwnam(user_name)
+                    _terminate_launch(launch_id, user.pw_uid)
+                return returncode
     finally:
         os.close(process_pidfd)
 

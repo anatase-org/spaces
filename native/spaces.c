@@ -70,7 +70,6 @@ int __wrap___libc_start_main(
 #endif
 
 static volatile sig_atomic_t forwarded_child = -1;
-static volatile sig_atomic_t termination_requested = 0;
 
 typedef struct {
     pid_t pid;
@@ -90,11 +89,8 @@ static void forward_term(int signum)
 {
     pid_t child = (pid_t)forwarded_child;
 
-    if (child > 0) {
+    if (child > 0)
         (void)kill(child, signum);
-    } else {
-        termination_requested = signum;
-    }
 }
 
 static int configure_supervisor_signals(void)
@@ -241,67 +237,63 @@ static bool process_start_time(
     return false;
 }
 
-static void terminate_adopted_groups(int signum)
+/* Only signal this subreaper's own children. A runtime such as
+ * pressure-vessel can put each descendant in a different process group or
+ * session; killing a single group misses them (and can hit unrelated tasks).
+ * As parents exit, their surviving children become ours in turn. */
+static void signal_adopted_children(int signum)
 {
-    char buffer[4096];
     char path[96];
-    char *cursor;
-    ssize_t size;
-    pid_t own_group = getpgrp();
-    pid_t groups[32];
-    size_t group_count = 0;
-    int descriptor;
+    FILE *children;
+    char *line = NULL;
+    size_t capacity = 0;
 
-    if (snprintf(
-            path,
-            sizeof(path),
-            "/proc/self/task/%ld/children",
-            (long)getpid()
-        ) >= (int)sizeof(path))
+    if (snprintf(path, sizeof(path), "/proc/self/task/%ld/children",
+                 (long)getpid()) >= (int)sizeof(path))
         return;
-    descriptor = open(path, O_RDONLY | O_CLOEXEC);
-    if (descriptor < 0)
+    children = fopen(path, "r");
+    if (children == NULL)
         return;
-    do {
-        size = read(descriptor, buffer, sizeof(buffer) - 1);
-    } while (size < 0 && errno == EINTR);
-    close(descriptor);
-    if (size <= 0)
-        return;
-    buffer[size] = '\0';
-    cursor = buffer;
-    while (*cursor != '\0' && group_count < 32) {
-        unsigned long long process_value;
-        char *end;
-        pid_t group;
-        size_t index;
-        bool known = false;
+    while (getline(&line, &capacity, children) >= 0) {
+        const char *cursor = line;
 
-        while (*cursor == ' ')
-            cursor++;
-        if (*cursor == '\0')
-            break;
-        end = cursor;
-        while (*end != '\0' && *end != ' ')
-            end++;
-        if (!parse_unsigned(
-                cursor, end, (unsigned long long)INT_MAX, &process_value
-            ))
-            break;
-        group = getpgid((pid_t)process_value);
-        if (group > 1 && group != own_group) {
-            for (index = 0; index < group_count; index++) {
-                if (groups[index] == group) {
-                    known = true;
-                    break;
-                }
-            }
-            if (!known) {
-                groups[group_count++] = group;
-                (void)kill(-group, signum);
-            }
+        while (*cursor != '\0') {
+            const char *end;
+            unsigned long long child;
+
+            while (*cursor == ' ' || *cursor == '\n')
+                cursor++;
+            if (*cursor == '\0')
+                break;
+            end = cursor;
+            while (*end != '\0' && *end != ' ' && *end != '\n')
+                end++;
+            if (parse_unsigned(cursor, end, INT_MAX, &child) && child > 1)
+                (void)kill((pid_t)child, signum);
+            cursor = end;
         }
-        cursor = end;
+    }
+    free(line);
+    fclose(children);
+}
+
+static void terminate_adopted_children(int signum)
+{
+    int attempts;
+
+    for (attempts = 0; attempts < 100; attempts++) {
+        pid_t child;
+
+        do {
+            child = waitpid(-1, NULL, WNOHANG);
+        } while (child > 0 || (child < 0 && errno == EINTR));
+        if (child < 0)
+            return; /* No children left, including newly adopted ones. */
+
+        /* Give cooperative programs time to exit, then also handle parents
+         * that ignore TERM and their subsequently adopted descendants. */
+        signal_adopted_children(attempts < 20 ? signum : SIGKILL);
+        usleep(100000);
     }
 }
 
@@ -1208,68 +1200,89 @@ static void detach_terminal(void)
 static void monitor_application(
     char **command,
     AgentReference agent,
-    int status_descriptor
+    int status_descriptor,
+    bool wait_for_descendants,
+    const sigset_t *signals,
+    const sigset_t *original_mask
 )
 {
     /*
      * Stay in the machinectl-created PAM session: polkit scopes the agent to
-     * that session.  The original launcher may return after a GUI daemonizes,
-     * while this adopted monitor keeps only the application tree and agent
-     * alive, then removes both without creating another logind session.
+     * that session. Ordinary launches may return after a GUI daemonizes.
+     * Steam needs the launch to stay alive until the entire tree exits, so
+     * that stopping its launcher can still reach the monitor.
      */
     pid_t application;
     bool reported = false;
+    int application_status = 1 << 8;
+    int terminating_signal = 0;
     int status;
 
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) < 0) {
-        report_status(status_descriptor, 1 << 8);
+        report_status(status_descriptor, application_status);
         close(status_descriptor);
         release_agent_reference(&agent);
         _exit(1);
     }
     application = fork();
     if (application < 0) {
-        report_status(status_descriptor, 1 << 8);
+        report_status(status_descriptor, application_status);
         close(status_descriptor);
         release_agent_reference(&agent);
         _exit(1);
     }
-    if (application == 0)
+    if (application == 0) {
+        (void)sigprocmask(SIG_SETMASK, original_mask, NULL);
         execute_application(command);
+    }
 
-    forwarded_child = application;
     if (configure_supervisor_signals() < 0) {
-        (void)kill(application, SIGTERM);
-        report_status(status_descriptor, 1 << 8);
+        terminate_adopted_children(SIGTERM);
+        report_status(status_descriptor, application_status);
         close(status_descriptor);
         release_agent_reference(&agent);
         _exit(1);
     }
     (void)signal(SIGPIPE, SIG_IGN);
 
+    /* TERM and CHLD were blocked before forking. Drain exited children then
+     * wait synchronously for either signal, so a stop cannot be lost between
+     * checking the tree and entering a blocking wait. */
     for (;;) {
-        pid_t waited = waitpid(-1, &status, 0);
+        pid_t waited = waitpid(-1, &status, WNOHANG);
 
         if (waited < 0) {
-            if (errno == EINTR && !termination_requested)
+            if (errno == EINTR)
                 continue;
             break;
         }
-        if (waited == application && !reported) {
-            forwarded_child = -1;
-            report_status(status_descriptor, status);
-            close(status_descriptor);
-            status_descriptor = -1;
-            reported = true;
-            detach_terminal();
+        if (waited == application) {
+            application_status = status;
+            if (!wait_for_descendants && !reported) {
+                report_status(status_descriptor, status);
+                close(status_descriptor);
+                status_descriptor = -1;
+                reported = true;
+                detach_terminal();
+            }
         }
-        if (termination_requested)
+        if (waited > 0)
+            continue;
+
+        int received = sigwaitinfo(signals, NULL);
+        if (received == SIGTERM) {
+            terminating_signal = received;
+            break;
+        }
+        if (received < 0 && errno != EINTR)
             break;
     }
-    if (termination_requested)
-        terminate_adopted_groups((int)termination_requested);
+    if (terminating_signal != 0) {
+        terminate_adopted_children(terminating_signal);
+        application_status = terminating_signal;
+    }
     if (!reported) {
-        report_status(status_descriptor, 1 << 8);
+        report_status(status_descriptor, application_status);
         close(status_descriptor);
     }
     release_agent_reference(&agent);
@@ -1310,6 +1323,8 @@ int main(int argc, char **argv)
     int agent_ready_descriptor;
     AgentReference agent_reference;
     pid_t monitor;
+    sigset_t monitor_signals;
+    sigset_t original_mask;
     int index = 1;
 
     dbus_environment = calloc((size_t)argc, sizeof(*dbus_environment));
@@ -1394,8 +1409,18 @@ int main(int argc, char **argv)
         release_agent_reference(&agent_reference);
         return 1;
     }
+    sigemptyset(&monitor_signals);
+    sigaddset(&monitor_signals, SIGTERM);
+    sigaddset(&monitor_signals, SIGCHLD);
+    if (sigprocmask(SIG_BLOCK, &monitor_signals, &original_mask) < 0) {
+        close(status_pipe[0]);
+        close(status_pipe[1]);
+        release_agent_reference(&agent_reference);
+        return 1;
+    }
     monitor = fork();
     if (monitor < 0) {
+        (void)sigprocmask(SIG_SETMASK, &original_mask, NULL);
         close(status_pipe[0]);
         close(status_pipe[1]);
         release_agent_reference(&agent_reference);
@@ -1403,7 +1428,8 @@ int main(int argc, char **argv)
     }
     if (monitor == 0) {
         close(status_pipe[0]);
-        monitor_application(command, agent_reference, status_pipe[1]);
+        monitor_application(command, agent_reference, status_pipe[1],
+                            steam_arguments, &monitor_signals, &original_mask);
     }
     agent_reference.held = false;
 
@@ -1414,6 +1440,7 @@ int main(int argc, char **argv)
         close(status_pipe[0]);
         return 1;
     }
+    (void)sigprocmask(SIG_SETMASK, &original_mask, NULL);
     if (read_status(status_pipe[0], &status) < 0) {
         (void)kill(monitor, SIGTERM);
         close(status_pipe[0]);
