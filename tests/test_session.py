@@ -474,6 +474,101 @@ class DesktopPathTests(unittest.TestCase):
                 )
             )
 
+    def test_gamescope_socket_detected_in_gamemode_without_manager_variable(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            desktop_user = user(root)
+            account = pwd.getpwuid(os.getuid())
+            runtime = root / "runtime"
+            runtime.mkdir()
+            with socket.socket(socket.AF_UNIX) as compositor:
+                source = runtime / "gamescope-0"
+                compositor.bind(str(source))
+                result = session._gamescope_binding(
+                    desktop_user, account, runtime, {"DESKTOP_SESSION": "gamemode"}
+                )
+                self.assertIsNotNone(result)
+                self.assertEqual(result.source, source)
+                self.assertEqual(result.destination, str(source))
+                self.assertIsNone(session._gamescope_binding(
+                    desktop_user, account, runtime, {"DESKTOP_SESSION": "KDE"}
+                ))
+                self.assertIsNone(session._gamescope_binding(
+                    desktop_user, account, runtime, {
+                        "DESKTOP_SESSION": "gamemode", "DISABLE_GAMESCOPE_WSI": "1"
+                    }
+                ))
+                with socket.socket(socket.AF_UNIX) as other:
+                    second = runtime / "gamescope-1"
+                    other.bind(str(second))
+                    self.assertIsNone(session._gamescope_binding(
+                        desktop_user, account, runtime, {"DESKTOP_SESSION": "gamemode"}
+                    ))
+                    explicit = session._gamescope_binding(
+                        desktop_user, account, runtime, {"GAMESCOPE_WAYLAND_DISPLAY": "gamescope-1"}
+                    )
+                    self.assertEqual(explicit.source, second)
+
+    def test_gamescope_socket_cannot_forward_unrelated_runtime_resources(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            desktop_user = user(root)
+            account = pwd.getpwuid(os.getuid())
+            runtime = root / "runtime"
+            runtime.mkdir()
+            with socket.socket(socket.AF_UNIX) as unrelated:
+                bus = runtime / "bus"
+                unrelated.bind(str(bus))
+                (runtime / "gamescope-0").symlink_to(bus)
+                for requested in ("gamescope-0", "bus", "../gamescope-1", "/tmp/gamescope-0"):
+                    with self.subTest(requested=requested):
+                        self.assertIsNone(session._gamescope_binding(
+                            desktop_user, account, runtime, {"GAMESCOPE_WAYLAND_DISPLAY": requested}
+                        ))
+
+    def test_plan_publishes_gamescope_socket_for_xwayland_without_changing_display(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            desktop_user = user(root)
+            metadata = SimpleNamespace(st_dev=1, st_ino=2)
+            runtime_socket = Path(f"/run/user/{desktop_user.uid}/gamescope-0")
+            binding = session.DesktopBind(str(runtime_socket), runtime_socket, 1, 3)
+
+            def validate(path: Path, **_kwargs: object) -> object:
+                if path == Path("/tmp/.X11-unix/X1"):
+                    return path, metadata
+                return None
+
+            with (
+                mock.patch.object(session, "_validated_source", side_effect=validate),
+                mock.patch.object(session, "_gamescope_binding", return_value=binding),
+            ):
+                plan = session._plan(
+                    desktop_user, graphical(session_type="x11"),
+                    {"DISPLAY": ":1", "DESKTOP_SESSION": "gamemode"},
+                    root / "generated",
+                )
+            self.assertIn(binding, plan.binds)
+            self.assertEqual(plan.environment["DISPLAY"], ":1")
+            self.assertEqual(plan.environment["GAMESCOPE_WAYLAND_DISPLAY"], "gamescope-0")
+            self.assertEqual(plan.environment["ENABLE_GAMESCOPE_WSI"], "1")
+            self.assertNotIn("WAYLAND_DISPLAY", plan.environment)
+            self.assertNotIn("XDG_RUNTIME_DIR", plan.environment)
+            self.assertEqual(session._validate_desktop_environment(plan.environment), plan.environment)
+
+    def test_plan_does_not_publish_unvalidated_gamescope_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            desktop_user = user(root)
+            with mock.patch.object(session, "_validated_source", return_value=None):
+                plan = session._plan(
+                    desktop_user, graphical(),
+                    {"GAMESCOPE_WAYLAND_DISPLAY": "/tmp/foreign", "ENABLE_GAMESCOPE_WSI": "1"},
+                    root / "generated",
+                )
+            self.assertNotIn("GAMESCOPE_WAYLAND_DISPLAY", plan.environment)
+            self.assertNotIn("ENABLE_GAMESCOPE_WSI", plan.environment)
+
     @unittest.skipUnless(shutil.which("dconf"), "dconf is required")
     def test_host_gtk_button_layout_is_a_session_dconf_default(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

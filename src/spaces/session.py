@@ -51,6 +51,7 @@ LOCAL_DISPLAY_PATTERN = re.compile(
     r"^(?:(?:unix)/)?:(?P<number>[0-9]+)(?:\.[0-9]+)?$"
 )
 SOCKET_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+$")
+GAMESCOPE_SOCKET_NAME_PATTERN = re.compile(r"^gamescope-[0-9]+$")
 MIME_TYPE_PATTERN = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*/"
     r"[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*$"
@@ -73,8 +74,11 @@ DESKTOP_ENVIRONMENT = frozenset(
         "COLORTERM",
         "DCONF_PROFILE",
         "DESKTOP_SESSION",
+        "DISABLE_GAMESCOPE_WSI",
         "DISPLAY",
+        "ENABLE_GAMESCOPE_WSI",
         "FONTCONFIG_FILE",
+        "GAMESCOPE_WAYLAND_DISPLAY",
         "GDK_BACKEND",
         "GDK_DPI_SCALE",
         "GDK_SCALE",
@@ -1822,6 +1826,83 @@ def _credential_plan(
     )
 
 
+def _gamescope_binding(
+    user: DesktopUser,
+    host_user: pwd.struct_passwd,
+    runtime: Path,
+    source_environment: dict[str, str],
+) -> DesktopBind | None:
+    """Forward the selected login's private Gamescope presentation socket."""
+    if (
+        source_environment.get("ENABLE_GAMESCOPE_WSI") == "0"
+        or source_environment.get("DISABLE_GAMESCOPE_WSI") == "1"
+    ):
+        return None
+    requested = source_environment.get("GAMESCOPE_WAYLAND_DISPLAY")
+    if requested:
+        source = Path(requested)
+        if not source.is_absolute():
+            source = runtime / source
+        if (
+            source.parent != runtime
+            or not GAMESCOPE_SOCKET_NAME_PATTERN.fullmatch(source.name)
+        ):
+            return None
+    else:
+        # Gaming Mode may import DISPLAY but not Gamescope's private socket
+        # name into the systemd user manager. Only infer it for a recognized
+        # gaming session with a single matching socket owned by this user.
+        desktops = {
+            item.casefold()
+            for key in (
+                "DESKTOP_SESSION", "XDG_SESSION_DESKTOP", "XDG_CURRENT_DESKTOP"
+            )
+            for item in source_environment.get(key, "").split(":")
+        }
+        if not desktops.intersection({"gamescope", "gamemode"}):
+            return None
+        candidates = []
+        for candidate in runtime.glob("gamescope-*"):
+            if not GAMESCOPE_SOCKET_NAME_PATTERN.fullmatch(candidate.name):
+                continue
+            try:
+                metadata = candidate.lstat()
+            except OSError:
+                continue
+            if (
+                stat.S_ISSOCK(metadata.st_mode) and metadata.st_uid == user.uid
+            ):
+                candidates.append(candidate)
+        if len(candidates) != 1:
+            return None
+        source = candidates[0]
+
+    try:
+        checked = _validated_source(
+            source, roots=(runtime,), kinds=(stat.S_IFSOCK,),
+            user=host_user, owner=user.uid,
+        )
+        if checked is None:
+            return None
+        resolved, metadata = checked
+        # A similarly named symlink must not grant access to some other
+        # runtime socket (for example the host user's session bus).
+        if resolved != runtime.resolve(strict=True) / source.name:
+            return None
+    except (OSError, RuntimeError, core.SpacesError) as error:
+        logger.warning(
+            _("Could not forward Gamescope presentation socket: %s."), error
+        )
+        return None
+
+    # Keep the standard relative Wayland socket name under the guest's own
+    # runtime directory. pressure-vessel explicitly forwards the socket
+    # named by GAMESCOPE_WAYLAND_DISPLAY into its nested container.
+    return DesktopBind(
+        str(runtime / source.name), resolved, metadata.st_dev, metadata.st_ino
+    )
+
+
 def _plan(
     user: DesktopUser,
     selected: LoginSession,
@@ -1845,6 +1926,9 @@ def _plan(
         "DBUS_SESSION_BUS_ADDRESS",
         "DCONF_PROFILE",
         "FONTCONFIG_FILE",
+        "GAMESCOPE_WAYLAND_DISPLAY",
+        "ENABLE_GAMESCOPE_WSI",
+        "DISABLE_GAMESCOPE_WSI",
         "GTK_USE_PORTAL",
         "PIPEWIRE_RUNTIME_DIR",
         "SSH_AUTH_SOCK",
@@ -1917,6 +2001,17 @@ def _plan(
             kinds=(stat.S_IFSOCK,),
         ):
             environment["DISPLAY"] = display
+
+    if "DISPLAY" in environment or "WAYLAND_DISPLAY" in environment:
+        gamescope = _gamescope_binding(
+            user, host_user, runtime, source_environment
+        )
+        if gamescope is not None:
+            binds.append(gamescope)
+            environment["GAMESCOPE_WAYLAND_DISPLAY"] = Path(
+                gamescope.destination
+            ).name
+            environment["ENABLE_GAMESCOPE_WSI"] = "1"
 
     xauthority_value = source_environment.get("XAUTHORITY")
     if "DISPLAY" in environment:
