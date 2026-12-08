@@ -1190,6 +1190,7 @@ class PrivilegedTests(unittest.TestCase):
                 priv.enter(
                     "alice@example@work",
                     ["--help", "literal value", "$HOME"],
+                    cwd="/home/alice/Projects",
                 ),
                 42,
             )
@@ -1221,6 +1222,11 @@ class PrivilegedTests(unittest.TestCase):
                         "--",
                         "shell",
                         "work",
+                        "/run/spaces-host/bin/spaces",
+                        "--cwd",
+                        "/home/alice/Projects",
+                        "--direct",
+                        "--",
                         "--help",
                         "literal value",
                         "$HOME",
@@ -1346,6 +1352,7 @@ class PrivilegedTests(unittest.TestCase):
                 priv.main(
                     [
                         "enter",
+                        "--cwd=/home/alice/Projects/my project",
                         "--caller-pid=4321",
                         "--steam-app-id=1234",
                         "--launch-environment="
@@ -1362,6 +1369,7 @@ class PrivilegedTests(unittest.TestCase):
         enter.assert_called_once_with(
             "alice@work",
             ["/usr/bin/kate"],
+            cwd="/home/alice/Projects/my project",
             launch_environment={
                 "DESKTOP_STARTUP_ID": "x11-id",
                 "XDG_ACTIVATION_TOKEN": "wayland-token",
@@ -1470,6 +1478,7 @@ class PrivilegedTests(unittest.TestCase):
                         "XDG_ACTIVATION_TOKEN": "wayland-token"
                     },
                     steam_app_id=1234,
+                    cwd="/home/alice/Projects/my project",
                 ),
                 42,
             )
@@ -1486,6 +1495,7 @@ class PrivilegedTests(unittest.TestCase):
             steam_app_id=1234,
             launcher=True,
             agent="/agent",
+            cwd="/home/alice/Projects/my project",
         )
 
     def test_disabled_desktop_uses_launcher_without_environment(self) -> None:
@@ -1588,6 +1598,40 @@ class PrivilegedTests(unittest.TestCase):
                 "-u",
             ],
         )
+
+    def test_machine_shell_preserves_cwd_with_direct_guest_execution(self) -> None:
+        cwd = "/home/alice/Projects/my project"
+        for command in ([], ["./run", "--literal", "$HOME"]):
+            with (
+                self.subTest(command=command),
+                mock.patch.object(
+                    priv.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess([], 0),
+                ) as run,
+            ):
+                self.assertEqual(
+                    priv._machine_shell("alice", "work", command, cwd=cwd), 0
+                )
+
+            self.assertEqual(
+                run.call_args.args[0],
+                [
+                    "/usr/bin/machinectl",
+                    "--quiet",
+                    "--uid=alice",
+                    "--setenv=AT_SPI_BUS_ADDRESS=",
+                    "--",
+                    "shell",
+                    "work",
+                    "/run/spaces-host/bin/spaces",
+                    "--cwd",
+                    cwd,
+                    "--direct",
+                    "--",
+                    *command,
+                ],
+            )
 
     def test_machine_shell_stops_when_the_caller_exits(self) -> None:
         real_popen = subprocess.Popen
@@ -1739,6 +1783,7 @@ class PrivilegedTests(unittest.TestCase):
                     },
                     launcher=True,
                     agent="/usr/libexec/polkit-agent",
+                    cwd="/home/alice/Projects/my project",
                 ),
                 0,
             )
@@ -1764,6 +1809,8 @@ class PrivilegedTests(unittest.TestCase):
                 "shell",
                 "work",
                 "/run/spaces-host/bin/spaces",
+                "--cwd",
+                "/home/alice/Projects/my project",
                 "--dbus-env",
                 "AT_SPI_BUS_ADDRESS",
                 "--dbus-env",
@@ -1867,6 +1914,7 @@ class PrivilegedTests(unittest.TestCase):
                     "builder",
                     "ubuntu",
                     ["id", "-u"],
+                    cwd="/home/alice/Projects",
                 ),
                 42,
         )
@@ -1898,6 +1946,11 @@ class PrivilegedTests(unittest.TestCase):
                         "--",
                         "shell",
                         "ubuntu",
+                        "/run/spaces-host/bin/spaces",
+                        "--cwd",
+                        "/home/alice/Projects",
+                        "--direct",
+                        "--",
                         "id",
                         "-u",
                     ],
@@ -2006,6 +2059,7 @@ class PrivilegedTests(unittest.TestCase):
                 priv.main(
                     [
                         "enter-as-user",
+                        "--cwd=/home/alice/Projects/my project",
                         "root",
                         "work",
                         "--",
@@ -2019,6 +2073,7 @@ class PrivilegedTests(unittest.TestCase):
             "root",
             "work",
             ["--help"],
+            cwd="/home/alice/Projects/my project",
         )
 
     def test_launch_return_code_is_propagated(self) -> None:

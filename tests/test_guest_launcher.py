@@ -138,3 +138,39 @@ class GuestLauncherTests(unittest.TestCase):
             timeout=5, capture_output=True,
         )
         self.assertEqual(result.returncode, 7)
+
+    def test_working_directory_is_preserved_when_accessible(self):
+        directory = self.directory()
+        project = directory / "my project $literal"
+        project.mkdir()
+        for options in ([], ["--direct"]):
+            with self.subTest(options=options):
+                result = subprocess.run(
+                    [str(self.binary), *options, "--cwd", str(project),
+                     "--", sys.executable, "-c",
+                     'import os; print(os.getcwd()); print(os.environ["PWD"])'],
+                    cwd=directory, timeout=5, capture_output=True, text=True,
+                    check=True,
+                )
+                self.assertEqual(result.stdout.splitlines(), [str(project)] * 2)
+
+    def test_working_directory_falls_back_when_unavailable(self):
+        directory = self.directory()
+        file_path = directory / "file"
+        file_path.touch()
+        inaccessible = directory / "inaccessible"
+        inaccessible.mkdir(mode=0o600)
+        self.addCleanup(inaccessible.chmod, 0o700)
+        paths = [directory / "missing", file_path]
+        if os.geteuid() != 0:
+            paths.append(inaccessible)
+        for path in paths:
+            for options in ([], ["--direct"]):
+                with self.subTest(path=path, options=options):
+                    result = subprocess.run(
+                        [str(self.binary), *options, "--cwd", str(path),
+                         "--", "/bin/pwd"],
+                        cwd=directory, timeout=5, capture_output=True, text=True,
+                        check=True,
+                    )
+                    self.assertEqual(result.stdout.strip(), str(directory))

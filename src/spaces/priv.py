@@ -374,14 +374,20 @@ def _machine_shell(
     caller_pidfd: int | None = None,
     launcher: bool = False,
     agent: str | None = None,
+    cwd: str | None = None,
 ) -> int:
     # Override any stale address inherited from the guest user manager,
     # including when this launch has no desktop forwarding at all.
     environment = {"AT_SPI_BUS_ADDRESS": "", **(environment or {})}
     actual_command = command
     launch_id = secrets.token_hex(16) if caller_pidfd is not None else None
-    if launcher:
+    if launcher or cwd is not None:
         actual_command = ["/run/spaces-host/bin/spaces"]
+        if cwd is not None:
+            actual_command.extend(["--cwd", cwd])
+        if not launcher:
+            actual_command.append("--direct")
+    if launcher:
         if launch_id is not None:
             actual_command.extend(["--launch-id", launch_id])
         # Only the stable desktop environment is published to D-Bus. The
@@ -399,6 +405,7 @@ def _machine_shell(
             actual_command.extend(
                 ["SteamLaunch", f"AppId={steam_app_id}"]
             )
+    if launcher or cwd is not None:
         actual_command.append("--")
         actual_command.extend(command)
     command_environment = {
@@ -464,10 +471,13 @@ def enter(
     launch_environment: dict[str, str] | None = None,
     steam_app_id: int | str | None = None,
     caller_pidfd: int | None = None,
+    cwd: str | None = None,
 ) -> int:
     launch_environment = _validate_launch_environment(launch_environment)
     validated_steam_app_id = _validate_steam_app_id(steam_app_id)
     launch_options: dict[str, Any] = {}
+    if cwd is not None:
+        launch_options["cwd"] = cwd
     if launch_environment:
         launch_options["launch_environment"] = launch_environment
     if validated_steam_app_id is not None:
@@ -578,6 +588,8 @@ def enter_as_user(
     user_name: str,
     space_name: str,
     command: list[str],
+    *,
+    cwd: str | None = None,
 ) -> int:
     if (
         not user_name
@@ -606,7 +618,7 @@ def enter_as_user(
     returncode = _ensure_space_started(space_name, entering=True)
     if returncode != 0:
         return returncode
-    return _machine_shell(user_name, space_name, command)
+    return _machine_shell(user_name, space_name, command, cwd=cwd)
 
 
 def _validate_launch_environment(
@@ -885,6 +897,7 @@ def build_parser() -> argparse.ArgumentParser:
     launch_parser.add_argument("space")
     enter_parser = subparsers.add_parser("enter")
     enter_parser.add_argument("--caller-pid")
+    enter_parser.add_argument("--cwd")
     enter_parser.add_argument("--launch-environment")
     enter_parser.add_argument("--steam-app-id")
     enter_parser.add_argument("target")
@@ -893,6 +906,7 @@ def build_parser() -> argparse.ArgumentParser:
         nargs=argparse.REMAINDER,
     )
     enter_as_user_parser = subparsers.add_parser("enter-as-user")
+    enter_as_user_parser.add_argument("--cwd")
     enter_as_user_parser.add_argument("user")
     enter_as_user_parser.add_argument("space")
     enter_as_user_parser.add_argument(
@@ -914,6 +928,8 @@ def main(argv: list[str] | None = None) -> int:
             return launch(arguments.space)
         if arguments.command == "enter":
             launch_options = {}
+            if arguments.cwd is not None:
+                launch_options["cwd"] = arguments.cwd
             if arguments.launch_environment is not None:
                 launch_options["launch_environment"] = json.loads(
                     arguments.launch_environment
@@ -938,6 +954,7 @@ def main(argv: list[str] | None = None) -> int:
                 arguments.user,
                 arguments.space,
                 arguments.command_arguments,
+                cwd=arguments.cwd,
             )
 
         payload = json.loads(arguments.payload)

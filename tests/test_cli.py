@@ -1102,6 +1102,7 @@ class CliTests(unittest.TestCase):
         invoke.assert_called_once_with(
             "enter",
             [
+                f"--cwd={Path.cwd()}",
                 "alice@work",
                 "--",
                 "sh",
@@ -1129,8 +1130,22 @@ class CliTests(unittest.TestCase):
 
         invoke.assert_called_once_with(
             "enter",
-            ["alice@work"],
+            [f"--cwd={Path.cwd()}", "alice@work"],
         )
+
+    def test_enter_without_resolvable_cwd_falls_back_to_default(self) -> None:
+        identity = core.Identity(1000, 1000, Path("/home/alice"))
+        with (
+            mock.patch.object(core, "initiating_identity", return_value=identity),
+            mock.patch.object(
+                cli.pwd, "getpwuid", return_value=mock.Mock(pw_name="alice")
+            ),
+            mock.patch.object(cli.os, "getcwd", side_effect=FileNotFoundError),
+            mock.patch.object(cli, "_invoke_raw_helper", return_value=0) as invoke,
+        ):
+            self.assertEqual(cli.main(["enter", "work"]), 0)
+
+        invoke.assert_called_once_with("enter", ["alice@work"])
 
     def test_enter_creates_missing_fixed_distribution_then_enters(self) -> None:
         identity = core.Identity(1000, 1000, Path("/home/alice"))
@@ -1164,7 +1179,7 @@ class CliTests(unittest.TestCase):
             )
             invoke.assert_called_once_with(
                 "enter",
-                [f"alice@{distribution}"],
+                [f"--cwd={Path.cwd()}", f"alice@{distribution}"],
             )
 
     def test_enter_after_creation_preserves_options_and_command(self) -> None:
@@ -1207,6 +1222,7 @@ class CliTests(unittest.TestCase):
         invoke.assert_called_once_with(
             "enter-as-user",
             [
+                f"--cwd={Path.cwd()}",
                 "root",
                 "arch",
                 "--",
@@ -1261,7 +1277,7 @@ class CliTests(unittest.TestCase):
             )
             invoke.assert_called_once_with(
                 "enter",
-                ["alice@ubuntu"],
+                [f"--cwd={Path.cwd()}", "alice@ubuntu"],
             )
 
     def test_enter_creates_partial_space_with_missing_rootfs(self) -> None:
@@ -1302,7 +1318,7 @@ class CliTests(unittest.TestCase):
         )
         invoke.assert_called_once_with(
             "enter",
-            ["alice@ubuntu"],
+            [f"--cwd={Path.cwd()}", "alice@ubuntu"],
         )
 
     def test_cancelled_missing_space_creation_does_not_enter(self) -> None:
@@ -1378,7 +1394,7 @@ class CliTests(unittest.TestCase):
             create.assert_not_called()
             invoke.assert_called_once_with(
                 "enter",
-                [f"alice@{space}"],
+                [f"--cwd={Path.cwd()}", f"alice@{space}"],
             )
 
     def test_graphical_enter_sends_supported_launch_environment_to_helper(
@@ -1434,6 +1450,7 @@ class CliTests(unittest.TestCase):
                 "--launch-environment="
                 '{"DESKTOP_STARTUP_ID":"x11-startup-id",'
                 '"XDG_ACTIVATION_TOKEN":"wayland-token"}',
+                f"--cwd={Path.cwd()}",
                 "alice@work",
                 "--",
                 "/usr/bin/kate",
@@ -1482,6 +1499,7 @@ class CliTests(unittest.TestCase):
                 "--launch-environment="
                 '{"DESKTOP_STARTUP_ID":"x11-startup-id",'
                 '"XDG_ACTIVATION_TOKEN":"wayland-token"}',
+                f"--cwd={Path.cwd()}",
                 "alice@work",
                 "--",
                 "/usr/bin/kate",
@@ -1528,7 +1546,8 @@ class CliTests(unittest.TestCase):
                 )
 
             invoke.assert_called_once_with(
-                "enter", ["alice@work", "--", "/usr/bin/kate"]
+                "enter",
+                [f"--cwd={Path.cwd()}", "alice@work", "--", "/usr/bin/kate"],
             )
 
     def test_disabled_enter_uses_the_same_direct_entry_path(self) -> None:
@@ -1564,7 +1583,9 @@ class CliTests(unittest.TestCase):
             ):
                 self.assertEqual(cli.main(["enter", "work"]), 0)
 
-        invoke.assert_called_once_with("enter", ["alice@work"])
+        invoke.assert_called_once_with(
+            "enter", [f"--cwd={Path.cwd()}", "alice@work"]
+        )
 
     def test_enter_root_and_user_root_use_privileged_helper(self) -> None:
         for arguments in (
@@ -1599,6 +1620,7 @@ class CliTests(unittest.TestCase):
             invoke.assert_called_once_with(
                 "enter-as-user",
                 [
+                    f"--cwd={Path.cwd()}",
                     "root",
                     "work",
                     "--",
@@ -1632,6 +1654,7 @@ class CliTests(unittest.TestCase):
         invoke.assert_called_once_with(
             "enter-as-user",
             [
+                f"--cwd={Path.cwd()}",
                 "builder",
                 "work",
                 "--",

@@ -1132,9 +1132,14 @@ static void release_agent_reference(AgentReference *reference)
     reference->held = false;
 }
 
-static void execute_application(char **command)
+static _Noreturn void execute_application(char **command, const char *cwd)
 {
     int saved_errno;
+
+    /* Resolve the directory inside the guest, under the target user's
+     * credentials. If it is not accessible, retain the session's default. */
+    if (cwd != NULL && cwd[0] == '/' && chdir(cwd) == 0)
+        (void)setenv("PWD", cwd, 1);
 
     if (command[0] != NULL) {
         execvp(command[0], command);
@@ -1199,6 +1204,7 @@ static void detach_terminal(void)
 
 static void monitor_application(
     char **command,
+    const char *cwd,
     AgentReference agent,
     int status_descriptor,
     bool wait_for_descendants,
@@ -1233,7 +1239,7 @@ static void monitor_application(
     }
     if (application == 0) {
         (void)sigprocmask(SIG_SETMASK, original_mask, NULL);
-        execute_application(command);
+        execute_application(command, cwd);
     }
 
     if (configure_supervisor_signals() < 0) {
@@ -1313,10 +1319,12 @@ static int read_status(int descriptor, int *status)
 int main(int argc, char **argv)
 {
     const char *agent = NULL;
+    const char *cwd = NULL;
     char **dbus_environment;
     bool *merge_dbus_paths;
     char **command;
     bool steam_arguments = false;
+    bool direct = false;
     size_t dbus_environment_count = 0;
     int status_pipe[2];
     int status;
@@ -1344,6 +1352,18 @@ int main(int argc, char **argv)
             }
             agent = argv[index + 1];
             index += 2;
+        } else if (strcmp(argv[index], "--cwd") == 0) {
+            if (index + 1 >= argc) {
+                fprintf(stderr, "spaces: --cwd requires a path\n");
+                free(dbus_environment);
+                free(merge_dbus_paths);
+                return 2;
+            }
+            cwd = argv[index + 1];
+            index += 2;
+        } else if (strcmp(argv[index], "--direct") == 0) {
+            direct = true;
+            index++;
         } else if (strcmp(argv[index], "--dbus-env") == 0
                    || strcmp(argv[index], "--dbus-env-path") == 0) {
             bool merge_path =
@@ -1389,6 +1409,12 @@ int main(int argc, char **argv)
         return 2;
     }
     command = &argv[index + 1];
+    if (direct) {
+        /* Non-graphical entry needs no supervisor or desktop setup. */
+        free(dbus_environment);
+        free(merge_dbus_paths);
+        execute_application(command, cwd);
+    }
     // Steam integration, we need to be named reaper with SteamLaunch/AppID=
     if (steam_arguments)
         (void)prctl(PR_SET_NAME, "reaper", 0, 0, 0);
@@ -1428,7 +1454,7 @@ int main(int argc, char **argv)
     }
     if (monitor == 0) {
         close(status_pipe[0]);
-        monitor_application(command, agent_reference, status_pipe[1],
+        monitor_application(command, cwd, agent_reference, status_pipe[1],
                             steam_arguments, &monitor_signals, &original_mask);
     }
     agent_reference.held = false;

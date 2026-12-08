@@ -21,6 +21,8 @@ spaces enter ubuntu # or fedora, arch, or kali
 
 And follow the graphical prompts. After the space initializes, you will face a familiar terminal. Except, this time, it is a real Ubuntu system you can do anything you want in. Install packages, add custom services, use docker, install vs code, your dev toolchains, browsers, etc.
 
+`spaces enter` preserves your current working directory if it is accessible inside the space (for example, a shared `~/Projects` subdirectory). Otherwise, it uses the usual guest starting directory. This also applies when running a command with `spaces enter <space> -- <command>`.
+
 Everything works as it would on a normal system. If you install desktop packages, they appear on your taskbar. If you share your screen using Chrome, it works. The only overhead is 75mb of memory and 6 seconds of booting.
 
 By default, after creating a space or configuring it for your user, the `spaces@<your-space>` user service is enabled, ensuring that the space is started when you log in over ssh or in a graphical session. This is because the 6 seconds of startup would lead to an unacceptable user experience for novice users.

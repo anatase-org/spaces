@@ -678,6 +678,10 @@ def _enter(
     enable: bool = True,
 ) -> int:
     core.validate_space_name(space)
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = None
     target = core.STATE_ROOT / space
     info_path = target / "info.json"
     rootfs = target / "rootfs"
@@ -721,6 +725,8 @@ def _enter(
     else:
         operation = "enter-as-user"
         enter_arguments = [enter_user, space]
+    if cwd is not None:
+        enter_arguments.insert(0, f"--cwd={cwd}")
     if graphical and enter_user is None:
         # pkexec sanitizes its environment, so carry only these transient
         # same-user desktop launch identifiers through the privileged argument
