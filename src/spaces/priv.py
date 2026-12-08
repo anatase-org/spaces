@@ -379,6 +379,9 @@ def _machine_shell(
     # Override any stale address inherited from the guest user manager,
     # including when this launch has no desktop forwarding at all.
     environment = {"AT_SPI_BUS_ADDRESS": "", **(environment or {})}
+    # Fedora hosts may resolve /home through a symlink to /var/home.
+    if cwd is not None and (cwd == "/var/home" or cwd.startswith("/var/home/")):
+        cwd = cwd.removeprefix("/var")
     actual_command = command
     launch_id = secrets.token_hex(16) if caller_pidfd is not None else None
     if launcher or cwd is not None:

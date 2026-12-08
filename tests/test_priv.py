@@ -1633,6 +1633,27 @@ class PrivilegedTests(unittest.TestCase):
                 ],
             )
 
+    def test_machine_shell_translates_var_home_to_home(self) -> None:
+        for host, guest in (
+            ("/var/home", "/home"),
+            ("/var/home/alice/Projects", "/home/alice/Projects"),
+            ("/var/home-other/alice", "/var/home-other/alice"),
+            ("/home/alice/Projects", "/home/alice/Projects"),
+        ):
+            with (
+                self.subTest(host=host),
+                mock.patch.object(
+                    priv.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess([], 0),
+                ) as run,
+            ):
+                self.assertEqual(
+                    priv._machine_shell("alice", "work", [], cwd=host), 0
+                )
+                arguments = run.call_args.args[0]
+                self.assertEqual(arguments[arguments.index("--cwd") + 1], guest)
+
     def test_machine_shell_stops_when_the_caller_exits(self) -> None:
         real_popen = subprocess.Popen
         caller = real_popen(["/usr/bin/sleep", "0.1"])
