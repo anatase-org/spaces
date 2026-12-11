@@ -10,11 +10,20 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
 from spaces import core, host_config, priv, session, shortcuts
 from spaces.distro import ubuntu
+
+
+STATUS_WRAPPER = [
+    "/bin/sh", "-c",
+    'exec 3>"$1" || exit 1; shift; trap ":" INT QUIT; '
+    '"$@" 3>&-; status=$?; printf "%s\\n" "$status" >&3; exit "$status"',
+    "spaces-enter", "/home/.spaces-exit-test",
+]
 
 
 class PrivilegedTests(unittest.TestCase):
@@ -49,6 +58,18 @@ class PrivilegedTests(unittest.TestCase):
         for patcher in reversed(self.patches):
             patcher.stop()
         self.temporary.cleanup()
+
+    def mock_command_status(self, status: int = 0) -> None:
+        @contextmanager
+        def status_file(_space, _user):
+            with tempfile.TemporaryFile() as stream:
+                stream.write(f"{status}\n".encode())
+                stream.flush()
+                yield STATUS_WRAPPER[-1], stream.fileno()
+
+        patcher = mock.patch.object(priv, "_command_status_file", status_file)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_create_writes_metadata_and_bootstraps(self) -> None:
         with (
@@ -1154,6 +1175,7 @@ class PrivilegedTests(unittest.TestCase):
         start.assert_called_once_with("work")
 
     def test_enter_validates_user_then_starts_and_runs_machinectl(self) -> None:
+        self.mock_command_status(42)
         info = core.create_info(
             "work",
             {"id": "custom"},
@@ -1169,7 +1191,7 @@ class PrivilegedTests(unittest.TestCase):
         priv._write_info(space, info)
         unavailable = subprocess.CompletedProcess([], 1)
         started = subprocess.CompletedProcess([], 0)
-        entered = subprocess.CompletedProcess([], 42)
+        entered = subprocess.CompletedProcess([], 0)
         with (
             mock.patch.dict(os.environ, {"PKEXEC_UID": "1000"}, clear=True),
             mock.patch.object(
@@ -1222,6 +1244,7 @@ class PrivilegedTests(unittest.TestCase):
                         "--",
                         "shell",
                         "work",
+                        *STATUS_WRAPPER,
                         "/run/spaces-host/bin/spaces",
                         "--cwd",
                         "/home/alice/Projects",
@@ -1575,6 +1598,7 @@ class PrivilegedTests(unittest.TestCase):
         )
 
     def test_machine_shell_runs_direct(self) -> None:
+        self.mock_command_status(0)
         completed = subprocess.CompletedProcess([], 0)
         with mock.patch.object(
             priv.subprocess, "run", return_value=completed
@@ -1594,12 +1618,98 @@ class PrivilegedTests(unittest.TestCase):
                 "--",
                 "shell",
                 "work",
+                *STATUS_WRAPPER,
+                "/run/spaces-host/bin/spaces",
+                "--direct",
+                "--",
                 "id",
                 "-u",
             ],
         )
 
+    def test_machine_shell_returns_guest_exit_status(self) -> None:
+        home = self.state_root / "work" / "home"
+        home.mkdir(parents=True)
+        real_run = subprocess.run
+
+        def run_machinectl(arguments, *, check):
+            # Execute the actual reporting wrapper locally, replacing only
+            # the guest mount path and native launcher.
+            wrapper = arguments[arguments.index("shell") + 2:]
+            wrapper[4] = str(home / Path(wrapper[4]).name)
+            self.assertEqual(
+                stat.S_IMODE(Path(wrapper[4]).stat().st_mode), 0o600
+            )
+            wrapper[5:] = wrapper[wrapper.index("--", 5) + 1:]
+            result = real_run(wrapper, check=False, capture_output=True)
+            self.assertEqual(result.stdout, b"command output")
+            # machinectl itself returns success, irrespective of the command.
+            return subprocess.CompletedProcess(arguments, 0)
+
+        for status in (0, 1, 42, 127, 255):
+            with (
+                self.subTest(status=status),
+                mock.patch.object(priv.subprocess, "run", side_effect=run_machinectl),
+            ):
+                self.assertEqual(
+                    priv._machine_shell(
+                        "root", "work",
+                        ["/bin/sh", "-c", f"printf 'command output'; exit {status}"],
+                    ),
+                    status,
+                )
+                self.assertEqual(list(home.iterdir()), [])
+
+    def test_machine_shell_handles_missing_or_invalid_guest_status(self) -> None:
+        home = self.state_root / "work" / "home"
+        home.mkdir(parents=True)
+
+        for data, machine_status, expected in (
+            (b"", 0, 1),
+            (b"invalid\n", 0, 1),
+            (b"256\n", 0, 1),
+            (b"0000\n", 0, 1),
+            (b"42\n", 7, 7),
+        ):
+            def run_machinectl(arguments, *, check):
+                guest_path = arguments[arguments.index("spaces-enter") + 1]
+                status_path = home / Path(guest_path).name
+                status_path.write_bytes(data)
+                return subprocess.CompletedProcess(arguments, machine_status)
+
+            with (
+                self.subTest(data=data, machine_status=machine_status),
+                mock.patch.object(priv.subprocess, "run", side_effect=run_machinectl),
+            ):
+                self.assertEqual(
+                    priv._machine_shell("root", "work", ["true"]),
+                    expected,
+                )
+                self.assertEqual(list(home.iterdir()), [])
+
+    def test_machine_shell_does_not_follow_replaced_status_path(self) -> None:
+        home = self.state_root / "work" / "home"
+        home.mkdir(parents=True)
+        other = Path(self.temporary.name) / "other"
+        other.write_bytes(b"99\n")
+
+        def run_machinectl(arguments, *, check):
+            guest_path = arguments[arguments.index("spaces-enter") + 1]
+            status_path = home / Path(guest_path).name
+            status_path.write_bytes(b"42\n")
+            status_path.unlink()
+            status_path.symlink_to(other)
+            return subprocess.CompletedProcess(arguments, 0)
+
+        with mock.patch.object(
+            priv.subprocess, "run", side_effect=run_machinectl
+        ):
+            self.assertEqual(priv._machine_shell("root", "work", ["true"]), 42)
+        self.assertEqual(other.read_bytes(), b"99\n")
+        self.assertEqual(list(home.iterdir()), [])
+
     def test_machine_shell_preserves_cwd_with_direct_guest_execution(self) -> None:
+        self.mock_command_status(0)
         cwd = "/home/alice/Projects/my project"
         for command in ([], ["./run", "--literal", "$HOME"]):
             with (
@@ -1624,6 +1734,7 @@ class PrivilegedTests(unittest.TestCase):
                     "--",
                     "shell",
                     "work",
+                    *(STATUS_WRAPPER if command else []),
                     "/run/spaces-host/bin/spaces",
                     "--cwd",
                     cwd,
@@ -1655,6 +1766,7 @@ class PrivilegedTests(unittest.TestCase):
                 self.assertEqual(arguments[arguments.index("--cwd") + 1], guest)
 
     def test_machine_shell_stops_when_the_caller_exits(self) -> None:
+        self.mock_command_status(0)
         real_popen = subprocess.Popen
         caller = real_popen(["/usr/bin/sleep", "0.1"])
         caller_pidfd = os.pidfd_open(caller.pid)
@@ -1698,6 +1810,7 @@ class PrivilegedTests(unittest.TestCase):
                 machine.wait()
 
     def test_machine_shell_terminates_steam_launch_if_both_pidfds_ready(self) -> None:
+        self.mock_command_status(0)
         poller = mock.Mock()
         poller.poll.side_effect = [[], [(99, 1), (98, 1)]]
         machine = mock.Mock(pid=4321)
@@ -1722,6 +1835,7 @@ class PrivilegedTests(unittest.TestCase):
         machine.terminate.assert_not_called()
 
     def test_machine_shell_terminates_steam_launch_if_machinectl_exits_first(self) -> None:
+        self.mock_command_status(0)
         poller = mock.Mock()
         poller.poll.side_effect = [[], [(98, 1)]]
         machine = mock.Mock(pid=4321)
@@ -1783,6 +1897,7 @@ class PrivilegedTests(unittest.TestCase):
         self.assertEqual(close.call_args_list, [mock.call(23), mock.call(24)])
 
     def test_machine_shell_passes_file_environment_to_pam_command(self) -> None:
+        self.mock_command_status(0)
         completed = subprocess.CompletedProcess([], 0)
         with mock.patch.object(
             priv.subprocess, "run", return_value=completed
@@ -1829,6 +1944,7 @@ class PrivilegedTests(unittest.TestCase):
                 "--",
                 "shell",
                 "work",
+                *STATUS_WRAPPER,
                 "/run/spaces-host/bin/spaces",
                 "--cwd",
                 "/home/alice/Projects/my project",
@@ -1851,6 +1967,7 @@ class PrivilegedTests(unittest.TestCase):
     def test_machine_shell_keeps_transient_launch_environment_scoped(
         self,
     ) -> None:
+        self.mock_command_status(0)
         completed = subprocess.CompletedProcess([], 0)
         with mock.patch.object(
             priv.subprocess, "run", return_value=completed
@@ -1884,6 +2001,7 @@ class PrivilegedTests(unittest.TestCase):
                 "--",
                 "shell",
                 "work",
+                *STATUS_WRAPPER,
                 "/run/spaces-host/bin/spaces",
                 "--dbus-env",
                 "AT_SPI_BUS_ADDRESS",
@@ -1899,6 +2017,7 @@ class PrivilegedTests(unittest.TestCase):
     def test_enter_as_user_checks_target_instead_of_privileged_caller(
         self,
     ) -> None:
+        self.mock_command_status(42)
         space = self.state_root / "ubuntu"
         space.mkdir(parents=True)
         info = core.create_info(
@@ -1912,7 +2031,7 @@ class PrivilegedTests(unittest.TestCase):
         priv._write_info(space, info)
         unavailable = subprocess.CompletedProcess([], 1)
         started = subprocess.CompletedProcess([], 0)
-        entered = subprocess.CompletedProcess([], 42)
+        entered = subprocess.CompletedProcess([], 0)
         with (
             mock.patch.object(
                 priv.pwd,
@@ -1967,6 +2086,7 @@ class PrivilegedTests(unittest.TestCase):
                         "--",
                         "shell",
                         "ubuntu",
+                        *STATUS_WRAPPER,
                         "/run/spaces-host/bin/spaces",
                         "--cwd",
                         "/home/alice/Projects",
@@ -2015,11 +2135,12 @@ class PrivilegedTests(unittest.TestCase):
     def test_enter_as_root_does_not_depend_on_guest_authentication_agent(
         self,
     ) -> None:
+        self.mock_command_status(42)
         space = self.state_root / "ubuntu"
         space.mkdir(parents=True)
         priv._write_info(space, self.info)
         available = subprocess.CompletedProcess([], 0)
-        entered = subprocess.CompletedProcess([], 42)
+        entered = subprocess.CompletedProcess([], 0)
         with (
             mock.patch.object(
                 priv.subprocess,
@@ -2049,6 +2170,10 @@ class PrivilegedTests(unittest.TestCase):
                     "--",
                     "shell",
                     "ubuntu",
+                    *STATUS_WRAPPER,
+                    "/run/spaces-host/bin/spaces",
+                    "--direct",
+                    "--",
                     "apt-get",
                     "install",
                     "polkitd",

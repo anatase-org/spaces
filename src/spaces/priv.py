@@ -384,7 +384,7 @@ def _machine_shell(
         cwd = cwd.removeprefix("/var")
     actual_command = command
     launch_id = secrets.token_hex(16) if caller_pidfd is not None else None
-    if launcher or cwd is not None:
+    if command or launcher or cwd is not None:
         actual_command = ["/run/spaces-host/bin/spaces"]
         if cwd is not None:
             actual_command.extend(["--cwd", cwd])
@@ -408,7 +408,7 @@ def _machine_shell(
             actual_command.extend(
                 ["SteamLaunch", f"AppId={steam_app_id}"]
             )
-    if launcher or cwd is not None:
+    if command or launcher or cwd is not None:
         actual_command.append("--")
         actual_command.extend(command)
     command_environment = {
@@ -426,8 +426,80 @@ def _machine_shell(
         "--",
         "shell",
         space_name,
-        *actual_command,
     ]
+    if not command:
+        return _run_machine_command(
+            machine_command + actual_command,
+            user_name, caller_pidfd, steam_app_id, launch_id,
+        )
+
+    # machinectl shell does not propagate the guest's exit status. The
+    # wrapper reports it out of band, leaving the terminal streams alone.
+    with _command_status_file(space_name, user_name) as (guest_path, descriptor):
+        wrapped_command = [
+            "/bin/sh", "-c",
+            'exec 3>"$1" || exit 1; shift; trap ":" INT QUIT; '
+            '"$@" 3>&-; status=$?; printf "%s\\n" "$status" >&3; '
+            'exit "$status"',
+            "spaces-enter", guest_path,
+            *actual_command,
+        ]
+        returncode = _run_machine_command(
+            machine_command + wrapped_command,
+            user_name, caller_pidfd, steam_app_id, launch_id,
+        )
+        if returncode != 0:
+            return returncode
+        # Read the original inode, not a potentially replaced guest path.
+        data = os.pread(descriptor, 5, 0)
+        if 2 <= len(data) <= 4 and data.endswith(b"\n") and data[:-1].isdigit():
+            status = int(data[:-1])
+            if status <= 255:
+                return status
+        # Session failed to report (e.g. it was disconnected or killed).
+        return 1
+
+
+@contextmanager
+def _command_status_file(
+    space_name: str, user_name: str
+) -> Iterator[tuple[str, int]]:
+    # The space's home directory is already mounted at /home in the guest.
+    # Use a private, exclusive file and retain its fd for safe bounded reads.
+    uid = 0 if user_name == "root" else pwd.getpwnam(user_name).pw_uid
+    directory = os.open(
+        _space_directory(space_name) / "home",
+        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+    )
+    name = f".spaces-exit-{secrets.token_hex(16)}"
+    try:
+        descriptor = os.open(
+            name,
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=directory,
+        )
+        try:
+            os.fchown(descriptor, uid, -1)
+            yield f"/home/{name}", descriptor
+        finally:
+            os.close(descriptor)
+            try:
+                os.unlink(name, dir_fd=directory)
+            except (FileNotFoundError, IsADirectoryError):
+                # Guest root can replace the name; never remove a directory.
+                pass
+    finally:
+        os.close(directory)
+
+
+def _run_machine_command(
+    machine_command: list[str],
+    user_name: str,
+    caller_pidfd: int | None,
+    steam_app_id: int | None,
+    launch_id: str | None,
+) -> int:
     if caller_pidfd is None:
         return subprocess.run(machine_command, check=False).returncode
 

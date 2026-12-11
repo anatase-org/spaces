@@ -1081,7 +1081,7 @@ class CliTests(unittest.TestCase):
             mock.patch.object(
                 cli,
                 "_invoke_raw_helper",
-                return_value=0,
+                return_value=42,
             ) as invoke,
         ):
             self.assertEqual(
@@ -1095,7 +1095,7 @@ class CliTests(unittest.TestCase):
                         "printf '%s' \"$HOME\"",
                     ]
                 ),
-                0,
+                42,
             )
 
         run.assert_not_called()
